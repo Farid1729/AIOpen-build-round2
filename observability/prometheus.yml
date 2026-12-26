@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+scrape_configs:
+  - job_name: blinkut-gateway
+    static_configs:
+      - targets: ["gateway:8080"]
+  - job_name: blinkut-inventory
+    static_configs:
+      - targets: ["inventory:8080"]
+  - job_name: blinkut-checkout
+    static_configs:
+      - targets: ["checkout:8080"]
+  - job_name: blinkut-catalog
+    static_configs:
+      - targets: ["catalog:8080"]
