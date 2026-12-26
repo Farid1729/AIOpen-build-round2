@@ -1,0 +1,137 @@
+x-service-env: &service-env
+  REDIS_URL: redis://redis:6379/0
+  SERVICE_AUTH_TOKEN: ${SERVICE_AUTH_TOKEN:-local-service-token-change-me}
+  AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+  EVAL_ENABLED: ${EVAL_ENABLED:-false}
+  RESERVATION_TTL: ${RESERVATION_TTL:-2m}
+  PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+  MAX_WRITE_RPS: ${MAX_WRITE_RPS:-3000}
+  WAITING_ROOM_ENABLED: ${WAITING_ROOM_ENABLED:-false}
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  inventory:
+    build: .
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: inventory
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  checkout:
+    build: .
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: checkout
+      INVENTORY_URL: http://inventory:8080
+    depends_on:
+      redis:
+        condition: service_healthy
+      inventory:
+        condition: service_started
+    restart: unless-stopped
+
+  catalog:
+    build: .
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: catalog
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  notification:
+    build: .
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: notify
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  payment:
+    build: .
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: payment
+      CHECKOUT_URL: http://checkout:8080
+    depends_on:
+      redis:
+        condition: service_healthy
+      checkout:
+        condition: service_started
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      <<: *service-env
+      SERVICE_ROLE: gateway
+      CATALOG_URL: http://catalog:8080
+      INVENTORY_URL: http://inventory:8080
+      CHECKOUT_URL: http://checkout:8080
+    depends_on:
+      redis:
+        condition: service_healthy
+      inventory:
+        condition: service_started
+      checkout:
+        condition: service_started
+      catalog:
+        condition: service_started
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["observability"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - gateway
+      - inventory
+      - checkout
+      - catalog
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./observability/grafana-dashboard.json:/var/lib/grafana/dashboards/blinkut.json:ro
+      - ./observability/grafana-provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  prometheus-data:
+  grafana-data:

@@ -1,0 +1,309 @@
+openapi: 3.0.3
+info:
+  title: Blinkut Flash-Sale API
+  version: 1.0.0
+  description: Inventory, cached catalog, reservation, checkout, and payment webhook contract.
+servers:
+  - url: http://localhost:8080
+security:
+  - BearerAuth: []
+paths:
+  /api/stores/{storeId}/products:
+    get:
+      summary: List cached products and stock for a store
+      parameters:
+        - in: path
+          name: storeId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Catalog projection
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [store_id, products]
+                properties:
+                  store_id: { type: string }
+                  products:
+                    type: array
+                    items: { $ref: "#/components/schemas/Product" }
+  /api/cart/reserve:
+    post:
+      summary: Atomically reserve product stock with a TTL
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyOptional"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store_id, product_id, qty]
+              properties:
+                store_id: { type: string }
+                product_id: { type: string }
+                qty: { type: integer, minimum: 1 }
+      responses:
+        "201":
+          description: Reservation created or replayed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reservation_id]
+                properties:
+                  reservation_id: { type: string }
+        "409": { description: Product is sold out or request conflicts with existing state }
+        "429":
+          description: Capacity shed
+          headers:
+            Retry-After:
+              schema: { type: string }
+              description: Seconds before retry
+  /api/waiting-room:
+    post:
+      summary: Join the FIFO queue for a flash-sale product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store_id, product_id]
+              properties:
+                store_id: { type: string }
+                product_id: { type: string }
+      responses:
+        "201":
+          description: Waiting-room ticket issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket_id, position, status]
+                properties:
+                  ticket_id: { type: string }
+                  position: { type: integer }
+                  status: { type: string, enum: [WAITING] }
+  /api/waiting-room/{ticket}:
+    get:
+      summary: Poll waiting-room ticket admission
+      parameters:
+        - in: path
+          name: ticket
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Ticket admitted; send X-Waiting-Room-Ticket with the reservation request }
+        "202": { description: Ticket remains queued }
+  /api/checkout:
+    post:
+      summary: Create an idempotent pending order for a reservation
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyRequired"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reservation_id]
+              properties:
+                reservation_id: { type: string }
+      responses:
+        "201":
+          description: Order and mock payment attempt created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "200":
+          description: Idempotent replay of the original order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "409": { description: Reservation is not pending }
+        "429":
+          description: Capacity shed
+          headers:
+            Retry-After:
+              schema: { type: string }
+  /api/payments/webhook:
+    post:
+      summary: Apply a signed mock provider payment result
+      description: "Signature: X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, \"<t>.<raw body>\")>. The default development secret is whsec_aiopen_r2_test."
+      parameters:
+        - in: header
+          name: X-Signature
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payment_id, status]
+              properties:
+                payment_id: { type: string }
+                order_id: { type: string }
+                status:
+                  type: string
+                  enum: [paid, success, succeeded, failed, failure, declined]
+      responses:
+        "200":
+          description: Webhook applied or idempotently replayed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "401": { description: Invalid or expired signature }
+      security: []
+  /api/orders/{id}:
+    get:
+      summary: Read order status
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Order state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "404": { description: Order not found }
+  /api/events:
+    get:
+      summary: Read the recent Redis Stream event records
+      description: Returns up to 500 newest events with correlation IDs and stream offsets.
+      responses:
+        "200":
+          description: Events in the process-local event log
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: "#/components/schemas/DomainEvent" }
+  /api/ops/ask:
+    post:
+      summary: Explain a recent request error pattern from shared metrics
+      description: Uses Redis-backed one-minute route/status aggregates retained for one hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string }
+      responses:
+        "200":
+          description: Evidence-backed diagnostic answer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [question, answer, evidence]
+                properties:
+                  question: { type: string }
+                  answer: { type: string }
+                  evidence: { type: object }
+  /metrics:
+    get:
+      summary: Prometheus RED metrics
+      responses:
+        "200":
+          description: Prometheus exposition format
+          content:
+            text/plain:
+              schema: { type: string }
+  /api/eval/setup:
+    post:
+      summary: Seed a stock item and issue test user tokens
+      description: Available only when EVAL_ENABLED=true.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store_id, product_id, stock, users]
+              properties:
+                store_id: { type: string }
+                product_id: { type: string }
+                stock: { type: integer, minimum: 0 }
+                users: { type: integer, minimum: 0, maximum: 10000 }
+      responses:
+        "200":
+          description: Seeded and test user credentials created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, token]
+                      properties:
+                        id: { type: string }
+                        token: { type: string }
+        "404": { description: Eval endpoint disabled }
+      security: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+  parameters:
+    IdempotencyKeyRequired:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema: { type: string, maxLength: 128 }
+    IdempotencyKeyOptional:
+      in: header
+      name: Idempotency-Key
+      required: false
+      schema: { type: string, maxLength: 128 }
+  schemas:
+    Product:
+      type: object
+      required: [product_id, on_hand, reserved, available, version]
+      properties:
+        product_id: { type: string }
+        on_hand: { type: integer }
+        reserved: { type: integer }
+        available: { type: integer }
+        version: { type: integer, format: int64 }
+    Order:
+      type: object
+      required: [id, reservation_id, payment_id, status, created_at, updated_at]
+      properties:
+        id: { type: string }
+        reservation_id: { type: string }
+        payment_id: { type: string }
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, CONFIRMED, FAILED]
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DomainEvent:
+      type: object
+      required: [event_id, event_type, aggregate_id, sequence, correlation_id, data]
+      properties:
+        event_id: { type: string }
+        event_type: { type: string }
+        aggregate_id: { type: string }
+        sequence: { type: integer, format: int64 }
+        correlation_id: { type: string }
+        data: { type: object }

@@ -1,50 +1,76 @@
-# Blinkut inventory and checkout core
+# Blinkut flash-sale platform
 
-A dependency-free Go reference service for the festival-night launch. It seeds 500 stores with 20 hot products and 5 units of each product per store: 50,000 units total.
+This repository now has two run modes:
 
-## Run
+* **Distributed reference deployment (recommended):** six independent Go services backed by Redis 7 and Redis Streams. This is the runnable multi-service architecture.
+* **Legacy local core:** `go run .` without `SERVICE_ROLE` starts the original in-memory reference API for fast unit tests only. It is not safe behind multiple replicas.
 
-```sh
-go run .
-```
+## Start the multi-service deployment
 
-The service listens on `:8080`. `PORT` overrides the port and `RESERVATION_TTL` sets the hold lifetime (default `2m`). The seed data is in memory and resets on restart.
-
-## API
-
-Read the freshest local stock snapshot:
+Docker Compose is the complete local deployment. It runs an API gateway, inventory service, checkout service, catalog/read service, payment simulator, notification worker, and Redis Streams broker. Redis AOF persistence is enabled.
 
 ```sh
-curl 'localhost:8080/v1/stock?store_id=store-001&sku=hot-01'
+Copy-Item .env.example .env
+# Set EVAL_ENABLED=true in .env for automated evaluation.
+# Replace SERVICE_AUTH_TOKEN and Grafana credentials before exposing the deployment.
+docker compose up --build -d
 ```
 
-Reserve all requested lines atomically. Every request must include a stable, unique `Idempotency-Key`; retries with the same normalized basket return the original reservation:
+The public API is `http://localhost:8080`. Only the gateway port is published; service ports and Redis remain on the private Compose network. Set `AUTH_REQUIRED=true` (default in Compose) and send `Authorization: Bearer <token>` using a token returned by eval setup.
+
+Enable Prometheus and Grafana with:
 
 ```sh
-curl -X POST localhost:8080/v1/reservations \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: checkout-123' \
-  -d '{"store_id":"store-001","lines":[{"sku":"hot-01","quantity":2},{"sku":"hot-02","quantity":1}]}'
+docker compose --profile observability up --build -d
 ```
 
-Confirm a reservation to consume stock:
+Prometheus is at `http://localhost:9090`, Grafana at `http://localhost:3000`, and the provisioned **Blinkut flash sale** dashboard is available there. Default Grafana credentials are `admin` / `change-me`; override them in `.env`.
+
+## Required API contract
+
+The normative HTTP schemas are in [`openapi.yaml`](openapi.yaml); broker events are fully described in [`docs/events.md`](docs/events.md).
+
+* `GET /api/stores/{storeId}/products` reads the independent catalog projection. The catalog consumes versioned stock events; it does not call inventory on reads.
+* `POST /api/cart/reserve` accepts `{"store_id":"store-001","product_id":"hot-01","qty":1}` and returns `{"reservation_id":"..."}`. A sold-out item returns 409. The shared Redis token bucket returns 429 with `Retry-After` when shedding.
+* `POST /api/checkout` accepts `{"reservation_id":"..."}` and requires an `Idempotency-Key`. It returns an order with `id`, `status: "PENDING_PAYMENT"`, and `payment_id`. Reusing a key with a different reservation returns 422.
+* `POST /api/payments/webhook` verifies `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. Successful payment confirms the hold; failed payment releases it. Duplicate callbacks are idempotent.
+* `GET /api/orders/{id}` returns the order; successful payment changes `status` to `CONFIRMED`.
+* `POST /api/eval/setup` is disabled unless `EVAL_ENABLED=true`. It accepts `{"store_id":"eval-store","product_id":"hot-01","stock":500,"users":10}` and returns `{"users":[{"id":"...","token":"..."}]}`. `AUTH_REQUIRED=true` uses those credentials for the client API.
+
+Use the supplied development webhook secret `whsec_aiopen_r2_test` only for evaluation. Set `PAYMENT_WEBHOOK_SECRET` to a deployment-specific secret for any other environment.
+
+### Optional flash waiting room
+
+Set `WAITING_ROOM_ENABLED=true` to require a ticket for product reservations. Clients call `POST /api/waiting-room` with `store_id` and `product_id`, then poll `GET /api/waiting-room/{ticket}` until it returns 200/`ADMITTED`; include the ticket as `X-Waiting-Room-Ticket` on the reserve request. `WAITING_ROOM_CONCURRENCY` limits active tickets per product.
+
+## Architecture and correctness
+
+The external gateway routes to independent service processes. Inventory is the source of truth in Redis hashes. A Lua transaction serializes each reservation, confirmation, release, stock update, and corresponding Redis Stream append; stock cannot be reserved below zero even when multiple inventory API replicas race. Holds have TTLs and the expiration worker releases inventory and emits events. Shared idempotency keys are persisted in Redis.
+
+Checkout is a saga: it persists the pending order and payment request atomically, the separate mock payment worker waits 0.5–3 seconds and sends a signed webhook (about 10% fail), and checkout confirms or compensates inventory. An expired hold moves the order to `FAILED`. Redis-backed consumer groups drive the catalog and notification workers; event IDs/version checks make retries harmless, and abandoned pending messages are reclaimed. The catalog rebuilds from the retained stream and `POST /api/ops/replay` replays the projection on the private catalog service network.
+
+`AUTH_REQUIRED=true` enforces eval-issued Bearer credentials at the gateway; internal service calls use `SERVICE_AUTH_TOKEN`. The gateway never trusts a client-supplied internal token. Structured JSON logs preserve `X-Correlation-ID` across gateway, checkout, inventory, and payment. `GET /metrics` exports request/error counters and latency histograms; `POST /api/ops/ask` answers recent time-window questions from shared, one-minute route/status aggregates and returns the observed evidence. It retains one hour of metric data; older incidents need external log retention.
+
+## Load test
+
+[`loadtest/flash_sale.js`](loadtest/flash_sale.js) uses k6 against the deployment, seeds through the eval hook, exercises reservation → checkout → signed webhook, checks the catalog invariants, and reports HTTP requests/s, p95, HTTP failure and functional error rates, sold-out/shed counts, and oversell count. Each run uses distinct idempotency keys so rerunning against the same Redis data does not replay earlier requests. Defaults target 750 iterations/s (approximately 3,000 HTTP requests/s at four calls per iteration). Use synthetic stock greater than the expected accepted orders to sustain the full run:
 
 ```sh
-curl -X POST localhost:8080/v1/reservations/RESERVATION_ID/confirm
+k6 run --summary-export=summary.json `
+  -e BASE_URL=http://localhost:8080 `
+  -e STORE_ID=loadtest-store -e PRODUCT_ID=hot-01 `
+  -e STOCK=1000000 loadtest/flash_sale.js
 ```
 
-Cancel a pending reservation with `DELETE /v1/reservations/RESERVATION_ID`. Unconfirmed reservations release their holds when the TTL expires. `PUT /v1/inventory/{storeID}/{sku}` accepts `{"on_hand": 7}` for shelf-count adjustments and refuses counts below already reserved units.
+On Bash/macOS/Linux, replace the PowerShell backticks with `\` line continuations. Set `EVAL_ENABLED=true` before starting Compose. The test provisions one user token per maximum VU and works with `AUTH_REQUIRED=true`. Set `WAITING_ROOM_ENABLED=true` in both the deployment and k6 environment to exercise the queue.
 
-Subscribe to stock deltas with `GET /v1/stock/events` (Server-Sent Events). Events carry a monotonically increasing sequence and per-item version. Slow consumers may miss buffered deltas; clients should reconnect and fetch a fresh snapshot rather than treating events as a durable log.
+## Production boundary
 
-## Guarantees and production boundary
+The Compose system is a working distributed reference, not a certified public production deployment. Redis is a single node (AOF `everysec`), so it is a single point of failure and has no replica/failover; a Redis outage stops reservations and event delivery. Lua scripts span multiple keys and are intended for this single-node topology, not Redis Cluster hash-slot execution. Configure backups, HA, TLS, secret management, durable off-host logs/metrics, and a partitioned broker strategy before production. Load-test the actual target deployment before the festival spike; no public deployment URL or measured deployment run is included in this repository.
 
-The in-process lock makes reservation, confirmation, cancellation, and stock adjustment atomic within one service process. It prevents overselling under concurrent checkouts, supports idempotent retries, keeps stock reads current, and avoids holding the whole request open for downstream payment work.
-
-This is a runnable core/reference, not a multi-instance deployment: its inventory, reservations, and idempotency records are volatile and local to one process. Do not run multiple replicas behind a load balancer and expect shared stock correctness. The stock-adjustment endpoint has no authentication and is for local development only; do not expose this service publicly. For production, move each `(store_id, sku)` record and idempotency record to a shared durable store; enforce the reserve/confirm/release transitions transactionally or with an atomic script, and publish versioned deltas through a durable outbox/stream. Partition or route by store to distribute contention, put checkout behind a horizontally scaled API tier, and load-test at or above the observed 3,000 RPS before the event. The SSE feed is a low-latency projection hint; checkout must always trust the atomic reservation result, never a cached app snapshot.
-
-## Verify
+## Verify locally
 
 ```sh
 go test -race ./...
+go vet ./...
 ```

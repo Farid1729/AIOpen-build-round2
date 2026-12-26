@@ -81,6 +81,7 @@ type Inventory struct {
 	stock          map[stockKey]*Stock
 	reservations   map[string]*Reservation
 	idempotency    map[string]idempotencyRecord
+	outbox         []DomainEvent
 	subscribers    map[uint64]chan StockEvent
 	nextSubscriber uint64
 	sequence       uint64
@@ -118,6 +119,31 @@ func (i *Inventory) Get(storeID, sku string) (Stock, bool) {
 	return *s, true
 }
 
+func (i *Inventory) Snapshot(storeID string) []Stock {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.expireLocked(time.Now())
+	result := make([]Stock, 0)
+	for key, stock := range i.stock {
+		if storeID == "" || key.storeID == storeID {
+			result = append(result, *stock)
+		}
+	}
+	sort.Slice(result, func(a, b int) bool { return result[a].SKU < result[b].SKU })
+	return result
+}
+
+func (i *Inventory) Reservation(id string) (*Reservation, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.expireLocked(time.Now())
+	r, ok := i.reservations[id]
+	if !ok {
+		return nil, errNotFound
+	}
+	return cloneReservation(r), nil
+}
+
 func (i *Inventory) SetOnHand(storeID, sku string, quantity int) (Stock, error) {
 	if quantity < 0 {
 		return Stock{}, fmt.Errorf("on_hand must be non-negative")
@@ -127,7 +153,8 @@ func (i *Inventory) SetOnHand(storeID, sku string, quantity int) (Stock, error) 
 	i.expireLocked(time.Now())
 	s, ok := i.stock[stockKey{storeID, sku}]
 	if !ok {
-		return Stock{}, errNotFound
+		s = &Stock{StoreID: storeID, SKU: sku}
+		i.stock[stockKey{storeID, sku}] = s
 	}
 	if quantity < s.Reserved {
 		return Stock{}, errStockBelowHolds
@@ -136,6 +163,36 @@ func (i *Inventory) SetOnHand(storeID, sku string, quantity int) (Stock, error) 
 	s.Available = quantity - s.Reserved
 	i.publishLocked(s)
 	return *s, nil
+}
+
+func (i *Inventory) ResetOnHand(storeID, sku string, quantity int) (Stock, error) {
+	if quantity < 0 {
+		return Stock{}, fmt.Errorf("on_hand must be non-negative")
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.expireLocked(time.Now())
+	for _, reservation := range i.reservations {
+		if reservation.Status != "pending" || reservation.StoreID != storeID {
+			continue
+		}
+		for _, line := range reservation.Lines {
+			if line.SKU == sku {
+				i.releaseLocked(reservation, "cancelled")
+				break
+			}
+		}
+	}
+	key := stockKey{storeID, sku}
+	stock, ok := i.stock[key]
+	if !ok {
+		stock = &Stock{StoreID: storeID, SKU: sku}
+		i.stock[key] = stock
+	}
+	stock.OnHand = quantity
+	stock.Available = quantity - stock.Reserved
+	i.publishLocked(stock)
+	return *stock, nil
 }
 
 func (i *Inventory) Reserve(idempotencyKey string, req ReserveRequest) (*Reservation, error) {
@@ -287,6 +344,7 @@ func (i *Inventory) publishLocked(s *Stock) {
 	s.Version++
 	i.sequence++
 	event := StockEvent{Sequence: i.sequence, Stock: *s}
+	i.outbox = append(i.outbox, newDomainEvent("stock.changed", fmt.Sprintf("%s:%s", s.StoreID, s.SKU), i.sequence, *s))
 	for id, ch := range i.subscribers {
 		select {
 		case ch <- event:
@@ -295,6 +353,14 @@ func (i *Inventory) publishLocked(s *Stock) {
 			close(ch)
 		}
 	}
+}
+
+func (i *Inventory) TakeOutbox() []DomainEvent {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	events := i.outbox
+	i.outbox = nil
+	return events
 }
 
 func normalizeLines(lines []Line) ([]Line, error) {
@@ -336,6 +402,7 @@ func randomID() (string, error) {
 
 type API struct {
 	inventory *Inventory
+	commerce  *Commerce
 }
 
 func (a *API) routes() http.Handler {
@@ -349,7 +416,16 @@ func (a *API) routes() http.Handler {
 	mux.HandleFunc("POST /v1/reservations/{id}/confirm", a.confirm)
 	mux.HandleFunc("DELETE /v1/reservations/{id}", a.cancel)
 	mux.HandleFunc("GET /v1/stock/events", a.stockEvents)
-	return mux
+	mux.HandleFunc("GET /api/stores/{storeId}/products", a.commerce.listProducts)
+	mux.HandleFunc("POST /api/cart/reserve", a.commerce.reserve)
+	mux.HandleFunc("POST /api/checkout", a.commerce.checkout)
+	mux.HandleFunc("POST /api/payments/webhook", a.commerce.paymentWebhook)
+	mux.HandleFunc("GET /api/orders/{id}", a.commerce.getOrder)
+	mux.HandleFunc("GET /api/events", a.commerce.listEvents)
+	mux.HandleFunc("POST /api/eval/setup", a.commerce.evalSetup)
+	mux.HandleFunc("GET /metrics", a.commerce.metricsHandler)
+	mux.HandleFunc("POST /api/ops/ask", a.commerce.opsAsk)
+	return a.commerce.middleware(mux)
 }
 
 func (a *API) getStock(w http.ResponseWriter, r *http.Request) {
@@ -519,9 +595,24 @@ func main() {
 		}
 		ttl = parsed
 	}
-	inventory := NewInventory(ttl)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if role := strings.TrimSpace(os.Getenv("SERVICE_ROLE")); role != "" {
+		port := os.Getenv("PORT")
+		if port == "" {
+			port = "8080"
+		}
+		platform, err := NewRedisPlatform(ctx, role)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer platform.Close()
+		if err := platform.Run(ctx, port); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	inventory := NewInventory(ttl)
 	go inventory.expireLoop(ctx)
 
 	port := os.Getenv("PORT")
@@ -533,7 +624,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           (&API{inventory: inventory}).routes(),
+		Handler:           (&API{inventory: inventory, commerce: NewCommerce(inventory)}).routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
