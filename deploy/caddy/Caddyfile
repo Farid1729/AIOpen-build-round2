@@ -1,0 +1,3 @@
+{$PUBLIC_HOST:localhost} {
+	reverse_proxy gateway:8080
+}

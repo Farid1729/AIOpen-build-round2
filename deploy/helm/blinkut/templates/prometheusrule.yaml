@@ -1,0 +1,35 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "blinkut.fullname" . }}
+  labels:
+    {{- include "blinkut.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: blinkut.availability
+      rules:
+        - alert: BlinkutServiceUnavailable
+          expr: up{namespace="{{ .Release.Namespace }}",job=~"gateway|inventory|checkout|catalog"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Blinkut service scrape is unavailable"
+            description: "Prometheus has been unable to scrape {{ "{{" }} $labels.job {{ "}}" }} for more than two minutes."
+        - alert: BlinkutHighHTTPErrorRate
+          expr: |
+            sum(rate(blinkut_http_errors_total[5m]))
+            /
+            clamp_min(sum(rate(blinkut_http_requests_total[5m])), 1)
+            > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Blinkut HTTP error rate is elevated"
+            description: "Blinkut HTTP errors exceeded 5% of requests for five minutes."
+{{- end }}

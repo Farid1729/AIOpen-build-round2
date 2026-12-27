@@ -1,0 +1,24 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "blinkut.fullname" . }}
+  labels:
+    {{- include "blinkut.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "blinkut.fullname" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  jobLabel: app.kubernetes.io/component
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+{{- end }}
