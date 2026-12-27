@@ -64,9 +64,55 @@ k6 run --summary-export=summary.json `
 
 On Bash/macOS/Linux, replace the PowerShell backticks with `\` line continuations. Set `EVAL_ENABLED=true` before starting Compose. The test provisions one user token per maximum VU and works with `AUTH_REQUIRED=true`. Set `WAITING_ROOM_ENABLED=true` in both the deployment and k6 environment to exercise the queue.
 
-## Production boundary
+## Non-production Google Cloud demo
 
-The Compose system is a working distributed reference, not a certified public production deployment. Redis is a single node (AOF `everysec`), so it is a single point of failure and has no replica/failover; a Redis outage stops reservations and event delivery. Lua scripts span multiple keys and are intended for this single-node topology, not Redis Cluster hash-slot execution. Configure backups, HA, TLS, secret management, durable off-host logs/metrics, and a partitioned broker strategy before production. Load-test the actual target deployment before the festival spike; no public deployment URL or measured deployment run is included in this repository.
+For a low-cost public demo with a provider-managed HTTPS `run.app` URL, deploy the single-process in-memory API to Cloud Run:
+
+```powershell
+deploy\cloudrun\deploy.cmd <your-project-id> us-central1
+```
+
+The script builds locally, pushes an immutable timestamped image to Artifact Registry, and deploys one Cloud Run instance. At 1 vCPU and 512 MiB with CPU always allocated, compute is roughly $45–$50/month if continuously running in `us-central1`, before network egress, image storage, and other usage. Free-tier usage is shared across projects in the billing account and may already be consumed; budgets are alerts, not hard spending limits.
+
+This mode is **not production-ready**: it uses the legacy in-memory API, one instance, and the test webhook secret. Orders, inventory, and eval-issued tokens are lost when the instance restarts. `EVAL_ENABLED=true` deliberately exposes the evaluation setup hook, so do not use this deployment for real customers or production data. It does not provide the distributed services, Redis durability, HA, or validated 3,000-RPS capacity of the Compose/Helm architecture.
+
+## Kubernetes deployment
+
+The Helm chart at [`deploy/helm/blinkut`](deploy/helm/blinkut) deploys the application services with horizontal pod autoscaling, pod disruption budgets, ingress/TLS support, network policies, probes, and optional Prometheus Operator resources. It does **not** provision Redis: use managed Redis with TLS, HA, backups, and credentials from a secret manager. The chart requires a pre-created runtime Secret with `REDIS_URL`, `SERVICE_AUTH_TOKEN`, and `PAYMENT_WEBHOOK_SECRET`; it never generates demo secrets.
+
+```sh
+docker build -t <registry>/blinkut:<tag> .
+docker push <registry>/blinkut:<tag>
+
+# Provision the blinkut-runtime Kubernetes Secret through your approved
+# External Secrets Operator or Secrets Store CSI integration first.
+helm upgrade --install blinkut deploy/helm/blinkut \
+  --namespace blinkut --create-namespace \
+  --set image.repository=<registry>/blinkut \
+  --set image.tag=<immutable-image-tag> \
+  --set secrets.existingSecret=blinkut-runtime \
+  --set redis.useSentinel=false \
+  --set ingress.enabled=true \
+  --set ingress.host=blinkut.example.com \
+  --set ingress.tls.enabled=true \
+  --set ingress.tls.secretName=blinkut-tls \
+  --set monitoring.serviceMonitor.enabled=true \
+  --set monitoring.prometheusRule.enabled=true
+```
+
+The external Secret's `REDIS_URL` should use `rediss://` for managed Redis TLS. For a managed Sentinel endpoint, set `redis.useSentinel=true`, `redis.sentinelMasterName`, and `redis.sentinels`; provide Redis and Sentinel authentication values in the Secret as `REDIS_URL`, `REDIS_SENTINEL_USERNAME`, and `REDIS_SENTINEL_PASSWORD`. Enable the Prometheus Operator CRDs before enabling ServiceMonitor/PrometheusRule. Configure Alertmanager with a real notification receiver; alert rules alone do not deliver alerts.
+
+For managed Redis endpoints that use a private certificate authority, include its PEM certificate in the runtime Secret as `REDIS_CA_CERT`; the Redis client uses that CA to verify the TLS connection.
+
+Use an immutable image tag or digest and configure private-registry pull credentials with `image.pullSecrets`. Keep `EVAL_ENABLED=false`. The ingress TLS Secret must already contain a valid certificate for the configured host, or be provisioned by cert-manager. A domain, cloud load balancer, DNS, and certificate issuer must be configured outside this chart.
+
+Compose can also use automatic HTTPS and retained logs:
+
+```sh
+docker compose --profile observability --profile edge up --build -d
+```
+
+Set `PUBLIC_HOST=blinkut.example.com` and ensure DNS points to the Compose host. Caddy provisions and renews the TLS certificate. Loki/Promtail retain container logs; Prometheus and Grafana use persistent volumes.
 
 ## Verify locally
 

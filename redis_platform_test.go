@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func TestRedisPlatformConcurrentReservationsAndSaga(t *testing.T) {
@@ -147,6 +149,27 @@ func TestRedisPlatformConcurrentReservationsAndSaga(t *testing.T) {
 		t.Fatalf("checkout replay status=%d order=%+v", retryResponse.StatusCode, retried)
 	}
 
+	var conflictCalls atomic.Int32
+	conflictServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conflictCalls.Add(1)
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer conflictServer.Close()
+	t.Setenv("CHECKOUT_URL", conflictServer.URL)
+	paymentData, err := json.Marshal(map[string]string{"order_id": order.ID, "payment_id": order.PaymentID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paymentEvent := redis.XMessage{ID: "test-payment-event", Values: map[string]interface{}{
+		"event_type": "payment.requested", "data": string(paymentData),
+	}}
+	if err := checkout.paymentConsumer(ctx, paymentEvent); err != nil {
+		t.Fatalf("terminal payment conflict should be acknowledged: %v", err)
+	}
+	if conflictCalls.Load() != 1 {
+		t.Fatalf("payment webhook calls=%d; want 1", conflictCalls.Load())
+	}
+
 	webhookBody, _ := json.Marshal(map[string]string{"payment_id": order.PaymentID, "status": "paid"})
 	webhookRequest, _ := http.NewRequest(http.MethodPost, checkoutServer.URL+"/api/payments/webhook", bytes.NewReader(webhookBody))
 	webhookRequest.Header.Set("Content-Type", "application/json")
@@ -170,6 +193,19 @@ func TestRedisPlatformConcurrentReservationsAndSaga(t *testing.T) {
 	}
 	if confirmed.Status != "CONFIRMED" {
 		t.Fatalf("order status=%s; want CONFIRMED", confirmed.Status)
+	}
+	var terminalCalls atomic.Int32
+	terminalServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		terminalCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer terminalServer.Close()
+	t.Setenv("CHECKOUT_URL", terminalServer.URL)
+	if err := checkout.paymentConsumer(ctx, paymentEvent); err != nil {
+		t.Fatalf("terminal order should be acknowledged without another webhook: %v", err)
+	}
+	if terminalCalls.Load() != 0 {
+		t.Fatalf("terminal order generated %d payment webhook calls; want 0", terminalCalls.Load())
 	}
 	values, err = inventory.client.HGetAll(ctx, stockKey).Result()
 	if err != nil {

@@ -5,3 +5,6 @@
 *_test.go
 observability
 loadtest
+.env
+.env.*
+!.env.example

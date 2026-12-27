@@ -1,0 +1,6 @@
+.gcloudignore
+.gcloud
+.git
+.env
+.env.*
+!.env.example

@@ -1,0 +1,74 @@
+image:
+  repository: blinkut
+  tag: latest
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+replicaCount:
+  gateway: 3
+  inventory: 3
+  checkout: 3
+  catalog: 3
+  payment: 2
+  notification: 2
+
+config:
+  authRequired: true
+  evalEnabled: false
+  reservationTTL: 2m
+  maxWriteRPS: "3000"
+  waitingRoomEnabled: false
+  waitingRoomConcurrency: "100"
+
+secrets:
+  existingSecret: blinkut-runtime
+
+redis:
+  useSentinel: false
+  sentinelMasterName: ""
+  sentinels: ""
+
+ingress:
+  enabled: false
+  className: nginx
+  host: blinkut.example.com
+  tls:
+    enabled: false
+    secretName: blinkut-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "30"
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: ingress-nginx
+  monitoringNamespace: monitoring
+  extraIngressCIDRs: []
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+    ephemeral-storage: 1Gi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+service:
+  gatewayInternal:
+    enabled: false
+    sourceRanges: []

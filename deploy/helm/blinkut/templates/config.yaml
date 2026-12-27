@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "blinkut.fullname" . }}-config
+data:
+  AUTH_REQUIRED: {{ .Values.config.authRequired | quote }}
+  EVAL_ENABLED: {{ .Values.config.evalEnabled | quote }}
+  RESERVATION_TTL: {{ .Values.config.reservationTTL | quote }}
+  MAX_WRITE_RPS: {{ .Values.config.maxWriteRPS | quote }}
+  WAITING_ROOM_ENABLED: {{ .Values.config.waitingRoomEnabled | quote }}
+  WAITING_ROOM_CONCURRENCY: {{ .Values.config.waitingRoomConcurrency | quote }}
+  {{- if .Values.redis.useSentinel }}
+  REDIS_MASTER_NAME: {{ required "redis.sentinelMasterName is required when redis.useSentinel is true" .Values.redis.sentinelMasterName | quote }}
+  REDIS_SENTINELS: {{ required "redis.sentinels is required when redis.useSentinel is true" .Values.redis.sentinels | quote }}
+  {{- end }}

@@ -1,0 +1,37 @@
+{{- $root := . -}}
+{{- range $name := list "gateway" "inventory" "checkout" "catalog" "payment" "notification" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "blinkut.fullname" $root }}-{{ $name }}-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: {{ $name }}
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+{{- if $root.Values.autoscaling.enabled }}
+{{- if or (eq $name "gateway") (eq $name "inventory") (eq $name "checkout") (eq $name "catalog") }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "blinkut.fullname" $root }}-{{ $name }}-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "blinkut.fullname" $root }}-{{ $name }}
+  minReplicas: {{ $root.Values.autoscaling.minReplicas }}
+  maxReplicas: {{ $root.Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $root.Values.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}
+{{- end }}

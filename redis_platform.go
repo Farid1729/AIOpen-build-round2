@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,7 @@ const (
 )
 
 type RedisPlatform struct {
-	client        *redis.Client
+	client        redis.UniversalClient
 	role          string
 	webhookSecret string
 	internalToken string
@@ -52,12 +53,61 @@ func (r redisReservation) apiReservation() Reservation {
 	}
 }
 
-func NewRedisPlatform(ctx context.Context, role string) (*RedisPlatform, error) {
-	options, err := redis.ParseURL(envOr("REDIS_URL", "redis://redis:6379/0"))
+func splitCommaSeparated(value string) []string {
+	var values []string
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			values = append(values, item)
+		}
+	}
+	return values
+}
+
+func redisOptionsFromURL(redisURL, caPEM string) (*redis.Options, error) {
+	options, err := redis.ParseURL(redisURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse REDIS_URL: %w", err)
 	}
-	client := redis.NewClient(options)
+	if caPEM == "" {
+		return options, nil
+	}
+	if options.TLSConfig == nil {
+		return nil, errors.New("REDIS_CA_CERT requires a rediss:// REDIS_URL")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, errors.New("REDIS_CA_CERT must contain a PEM-encoded certificate")
+	}
+	options.TLSConfig.RootCAs = roots
+	return options, nil
+}
+
+func NewRedisPlatform(ctx context.Context, role string) (*RedisPlatform, error) {
+	options, err := redisOptionsFromURL(envOr("REDIS_URL", "redis://redis:6379/0"), os.Getenv("REDIS_CA_CERT"))
+	if err != nil {
+		return nil, err
+	}
+	var client redis.UniversalClient
+	sentinelAddrs := splitCommaSeparated(os.Getenv("REDIS_SENTINELS"))
+	if len(sentinelAddrs) > 0 {
+		masterName := strings.TrimSpace(envOr("REDIS_MASTER_NAME", ""))
+		if masterName == "" {
+			return nil, errors.New("REDIS_MASTER_NAME is required when REDIS_SENTINELS is set")
+		}
+		client = redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:       masterName,
+			SentinelAddrs:    sentinelAddrs,
+			SentinelUsername: os.Getenv("REDIS_SENTINEL_USERNAME"),
+			SentinelPassword: os.Getenv("REDIS_SENTINEL_PASSWORD"),
+			Username:         options.Username,
+			Password:         options.Password,
+			DB:               options.DB,
+			TLSConfig:        options.TLSConfig,
+		})
+	} else {
+		client = redis.NewClient(options)
+	}
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("connect to Redis: %w", err)
@@ -266,7 +316,10 @@ func (p *RedisPlatform) middleware(next http.Handler) http.Handler {
 			p.observeRequest(next, w, r, correlationID)
 			return
 		}
-		if envBool("AUTH_REQUIRED") && r.URL.Path != "/api/eval/setup" && r.URL.Path != "/api/payments/webhook" {
+		if envBool("AUTH_REQUIRED") &&
+			r.URL.Path != "/api/eval/setup" &&
+			r.URL.Path != "/api/payments/webhook" &&
+			r.URL.Path != "/metrics" {
 			token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 			if token == "" || p.client.HGet(r.Context(), "blinkut:users", token).Err() != nil {
 				p.observeRequest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1338,6 +1391,25 @@ func (p *RedisPlatform) paymentConsumer(ctx context.Context, message redis.XMess
 	if err := json.Unmarshal([]byte(fmt.Sprint(message.Values["data"])), &payment); err != nil {
 		return err
 	}
+	orderJSON, err := p.client.HGet(ctx, "blinkut:orders", payment.OrderID).Result()
+	if errors.Is(err, redis.Nil) {
+		log.Printf("service=payment event=%s skipped: order %q not found", message.ID, payment.OrderID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var order Order
+	if err := json.Unmarshal([]byte(orderJSON), &order); err != nil {
+		return err
+	}
+	if order.PaymentID != payment.PaymentID {
+		log.Printf("service=payment event=%s skipped: payment does not match order %q", message.ID, payment.OrderID)
+		return nil
+	}
+	if order.Status != "PENDING_PAYMENT" {
+		return nil
+	}
 	delay := 500 + rand.Intn(2500)
 	timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
 	defer timer.Stop()
@@ -1369,6 +1441,9 @@ func (p *RedisPlatform) paymentConsumer(ctx context.Context, message redis.XMess
 		return err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		return nil
+	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("checkout webhook returned %d", response.StatusCode)
 	}
@@ -1444,7 +1519,11 @@ func (p *RedisPlatform) metrics(w http.ResponseWriter, r *http.Request) {
 			route = parts[0] + " " + parts[1]
 		}
 		fmt.Fprintf(&output, "blinkut_http_requests_total{route=%q} %s\n", route, count)
-		fmt.Fprintf(&output, "blinkut_http_errors_total{route=%q} %s\n", route, errorsByRoute[label])
+		errorCount := errorsByRoute[label]
+		if errorCount == "" {
+			errorCount = "0"
+		}
+		fmt.Fprintf(&output, "blinkut_http_errors_total{route=%q} %s\n", route, errorCount)
 		latencyKey := "blinkut:metrics:latency:" + hex.EncodeToString([]byte(label))
 		samples, sampleErr := p.client.ZRangeWithScores(r.Context(), latencyKey, 0, -1).Result()
 		if sampleErr == nil {

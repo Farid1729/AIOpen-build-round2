@@ -1,5 +1,5 @@
 x-service-env: &service-env
-  REDIS_URL: redis://redis:6379/0
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
   SERVICE_AUTH_TOKEN: ${SERVICE_AUTH_TOKEN:-local-service-token-change-me}
   AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
   EVAL_ENABLED: ${EVAL_ENABLED:-false}
@@ -7,6 +7,11 @@ x-service-env: &service-env
   PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
   MAX_WRITE_RPS: ${MAX_WRITE_RPS:-3000}
   WAITING_ROOM_ENABLED: ${WAITING_ROOM_ENABLED:-false}
+  WAITING_ROOM_CONCURRENCY: ${WAITING_ROOM_CONCURRENCY:-100}
+  REDIS_MASTER_NAME: ${REDIS_MASTER_NAME:-}
+  REDIS_SENTINELS: ${REDIS_SENTINELS:-}
+  REDIS_SENTINEL_USERNAME: ${REDIS_SENTINEL_USERNAME:-}
+  REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:-}
 
 services:
   redis:
@@ -131,7 +136,46 @@ services:
       - prometheus
     restart: unless-stopped
 
+  loki:
+    image: grafana/loki:3.4.2
+    profiles: ["observability"]
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - loki-data:/loki
+    restart: unless-stopped
+
+  promtail:
+    image: grafana/promtail:3.4.2
+    profiles: ["observability"]
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./observability/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: ["edge"]
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:-localhost}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - gateway
+    restart: unless-stopped
+
 volumes:
   redis-data:
   prometheus-data:
   grafana-data:
+  loki-data:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,25 @@
+{{- if .Values.service.gatewayInternal.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "blinkut.fullname" . }}-gateway-internal
+  labels:
+    {{- include "blinkut.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  {{- with .Values.service.gatewayInternal.sourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/component: gateway
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+{{- end }}
