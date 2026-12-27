@@ -1,0 +1,28 @@
+{
+    "api_base_url":  "https://blinkut-demo-pxdgyhvnbq-uc.a.run.app",
+    "store_id":  "test-logins-83b882846ab345adb85ab32aa6081b43",
+    "product_id":  "test-product",
+    "generated_at_utc":  "2026-12-27T19:23:52.5275744Z",
+    "users":  [
+                  {
+                      "id":  "user-d44ce70252f8597f8acada9db3749f3e",
+                      "token":  "blinkut-4280bb832577f1fc91d0c4476d380f9e"
+                  },
+                  {
+                      "id":  "user-83f72a04085ef36849a9f8dfcdf9da1d",
+                      "token":  "blinkut-bcb2e1ee732f93daf8d99dc0d44552e7"
+                  },
+                  {
+                      "id":  "user-f3df0557f3c33a079b355af73621bb87",
+                      "token":  "blinkut-f568183d1d2efb4bcf18a7cf72856560"
+                  },
+                  {
+                      "id":  "user-88cfbbd5c15a5e3fcd233d276439d0c2",
+                      "token":  "blinkut-7dc7e4bf997ac788eda5adf172e32e09"
+                  },
+                  {
+                      "id":  "user-66d7a8cb11fffc1bda708fcb16438403",
+                      "token":  "blinkut-79672d880f96b29270515972fa2bd331"
+                  }
+              ]
+}
